@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_variables)]
 use crate::bencode::{BValue, parse_bencode};
 use crate::metainfo::Torrent;
 use std::io::{Read, Write};
@@ -140,7 +141,8 @@ pub fn announce_http(
 }
 
 fn parse_compact_peers(bytes: &[u8]) -> Result<Vec<SocketAddrV4>, String> {
-    if bytes.len() % 6 != 0 {
+    //if bytes.len() % 6 != 0
+    if !bytes.len().is_multiple_of(6) {
         return Err("compact peers length is not a multiple of 6".into());
     }
     Ok(bytes

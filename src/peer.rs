@@ -1,3 +1,5 @@
+#![allow(dead_code, unused_variables)]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;

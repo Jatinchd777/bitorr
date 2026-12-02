@@ -4,6 +4,7 @@ mod peer;
 mod sha1;
 mod storage;
 mod tracker;
+mod webseed;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -149,6 +150,7 @@ impl SharedState {
             if self.have_piece[p_idx] {
                 continue;
             }
+
             if let Some(slots) = self.piece_blocks.get_mut(&p_idx) {
                 if let Some(slot @ BlockSlot::Requested(_)) = slots.get_mut(b_idx) {
                     *slot = BlockSlot::Free;
@@ -157,7 +159,6 @@ impl SharedState {
         }
     }
 }
-
 struct VerifiedPiece {
     index: usize,
     data: Vec<u8>,
@@ -236,10 +237,60 @@ fn run_client(torrent_path: &str, out_dir: &str) -> Result<(), String> {
         torrent.total_length,
     );
 
-    let tracker_res = announce_http(&torrent, &peer_id, 6881)?;
-    println!("Tracker returned {} peers", tracker_res.peers.len());
+    let tracker_res = match announce_http(&torrent, &peer_id, 6881) {
+        Ok(res) => {
+            println!("Tracker returned {} peers", res.peers.len());
+            res
+        }
+        Err(e) => {
+            println!("Tracker announce failed: {e}");
+            crate::tracker::TrackerResponse {
+                interval: 0,
+                peers: Vec::new(),
+            }
+        }
+    };
+
     if tracker_res.peers.is_empty() {
-        return Err("no peers returned by tracker".into());
+        // Web-seed fallback (BEP 19): download directly over HTTP from the
+        // torrent's `url-list` when no tracker peers are available.
+        let seeds: Vec<crate::webseed::WebSeed> = torrent
+            .url_list
+            .iter()
+            .filter_map(|u| crate::webseed::WebSeed::from_url(u))
+            .collect();
+        println!(
+            "No peers available; trying web seeds ({} usable HTTP seeds of {} listed)",
+            seeds.len(),
+            torrent.url_list.len()
+        );
+        if seeds.is_empty() {
+            return Err(
+                "no peers returned by tracker and no usable http:// web seeds in url-list".into(),
+            );
+        }
+
+        let disk = std::sync::Arc::new(std::sync::Mutex::new(DiskWriter::new(&torrent, out_dir)?));
+        let piece_len = torrent.piece_length;
+        let total_pieces = torrent.pieces.len();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = crate::webseed::download_all(&seeds, &torrent, move |idx, data| {
+            let mut disk = disk.lock().unwrap();
+            disk.write_piece(idx, piece_len, &data)?;
+            drop(disk);
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n.is_multiple_of(50) || n == total_pieces {
+                println!("Progress: {n}/{total_pieces} pieces");
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                println!("Download complete!");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("web-seed download failed: {e}")),
+        }
     }
 
     let mut disk = DiskWriter::new(&torrent, out_dir)?;

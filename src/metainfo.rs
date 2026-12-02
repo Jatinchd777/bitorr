@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_variables)]
 use crate::bencode::{BValue, parse_bencode};
 use crate::sha1::sha1;
 use std::collections::BTreeMap;
@@ -62,13 +63,7 @@ impl Torrent {
 
         let announce = match get_str(&root_dict, b"announce") {
             Ok(url) if !url.is_empty() => url,
-            _ => extract_first_announce_list(&root_dict).ok_or_else(|| {
-                let keys: Vec<String> = root_dict
-                    .keys()
-                    .map(|k| String::from_utf8_lossy(k).into_owned())
-                    .collect();
-                format!("missing both 'announce' and 'announce-list'; top-level keys: {keys:?}")
-            })?,
+            _ => extract_first_announce_list(&root_dict).unwrap_or_default(),
         };
 
         let info_hash = sha1(&raw[info_span.0..info_span.1]);
@@ -138,6 +133,7 @@ impl Torrent {
 
         Ok(Torrent {
             announce,
+            url_list,
             info_hash,
             piece_length,
             pieces,
@@ -156,34 +152,6 @@ fn get_str(dict: &BTreeMap<Vec<u8>, BValue>, key: &[u8]) -> Result<String, Strin
             String::from_utf8_lossy(key)
         )),
     }
-}
-
-fn extract_url_list(dict: &BTreeMap<Vec<u8>, BValue>) -> Vec<String> {
-    let mut out = Vec::new();
-    match dict.get(b"url-list".as_slice()) {
-        Some(BValue::Bytes(b)) => {
-            if let Ok(s) = std::str::from_utf8(b) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-            }
-        }
-        Some(BValue::List(items)) => {
-            for item in items {
-                if let BValue::Bytes(b) = item {
-                    if let Ok(s) = std::str::from_utf8(b) {
-                        let t = s.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out
 }
 
 fn extract_url_list(dict: &BTreeMap<Vec<u8>, BValue>) -> Vec<String> {
