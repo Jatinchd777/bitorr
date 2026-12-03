@@ -56,23 +56,44 @@ impl Torrent {
             Ok(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
             _ => extract_first_announce_list(&root_dict),
         };
-
         if announce.is_none() && url_list.is_empty() {
             return Err("missing 'announce', 'announce-list', and 'url-list'".into());
         }
 
-        let announce = match get_str(&root_dict, b"announce") {
-            Ok(url) if !url.is_empty() => url,
-            _ => extract_first_announce_list(&root_dict).unwrap_or_default(),
-        };
-
         let info_hash = sha1(&raw[info_span.0..info_span.1]);
-
         let info_dict = match root_dict.get(b"info".as_slice()) {
             Some(BValue::Dict(d)) => d,
             _ => return Err("missing or invalid 'info' dict".into()),
         };
 
+        Self::from_info_dict(info_dict, info_hash, announce.unwrap_or_default(), url_list)
+    }
+
+    /// Builds a torrent from a raw bencoded `info` dictionary, as received
+    /// through the BEP 9 metadata extension. `announce` may be empty when the
+    /// torrent was discovered through DHT instead of a tracker.
+    pub fn from_metadata(metadata: &[u8], announce: Option<&str>) -> Result<Self, String> {
+        let info_hash = sha1(metadata);
+        let root = parse_bencode(metadata)?.value;
+        let info_dict = match root {
+            BValue::Dict(d) => d,
+            _ => return Err("metadata must be a dictionary".into()),
+        };
+
+        Self::from_info_dict(
+            &info_dict,
+            info_hash,
+            announce.unwrap_or_default().to_string(),
+            Vec::new(),
+        )
+    }
+
+    fn from_info_dict(
+        info_dict: &BTreeMap<Vec<u8>, BValue>,
+        info_hash: [u8; 20],
+        announce: String,
+        url_list: Vec<String>,
+    ) -> Result<Self, String> {
         let piece_length = get_u64(info_dict, b"piece length")?;
         let name = get_str(info_dict, b"name")?;
 
@@ -83,8 +104,10 @@ impl Torrent {
         if pieces_raw.len() % 20 != 0 {
             return Err("pieces byte length is not a multiple of 20".into());
         }
+
+        let chunk_size = 20;
         let pieces: Vec<[u8; 20]> = pieces_raw
-            .chunks_exact(20)
+            .chunks_exact(chunk_size)
             .map(|c| {
                 let mut arr = [0u8; 20];
                 arr.copy_from_slice(c);

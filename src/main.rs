@@ -1,4 +1,6 @@
 mod bencode;
+mod dht;
+mod magnet;
 mod metainfo;
 mod peer;
 mod sha1;
@@ -18,13 +20,15 @@ use std::time::{Duration, Instant};
 
 use crate::bencode::find_dict_value_span;
 use crate::metainfo::Torrent;
-use crate::peer::{BLOCK_SIZE, PeerConn, PeerMessage};
+use crate::peer::{BLOCK_SIZE, PeerConn, PeerMessage, PeerReadError};
 use crate::sha1::hex_encode;
 use crate::storage::{DiskWriter, PieceAssembler};
 use crate::tracker::{announce_http, generate_peer_id};
 
 const MAX_PIPELINE: usize = 8;
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockSlot {
@@ -209,7 +213,10 @@ impl Drop for InFlightGuard {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: {} <path/to/file.torrent> [output_dir]", args[0]);
+        eprintln!(
+            "Usage: {} <path/to/file.torrent|magnet-url> [output_dir]",
+            args[0]
+        );
         process::exit(1);
     }
 
@@ -222,11 +229,21 @@ fn main() {
     }
 }
 
-fn run_client(torrent_path: &str, out_dir: &str) -> Result<(), String> {
-    let raw = fs::read(torrent_path).map_err(|e| format!("read torrent failed: {e}"))?;
-    let info_span = find_dict_value_span(&raw, b"info")?;
-    let torrent = Torrent::from_bytes(&raw, info_span)?;
+fn run_client(input: &str, out_dir: &str) -> Result<(), String> {
     let peer_id = generate_peer_id();
+    let (torrent, magnet_peers) = if input.starts_with("magnet:") {
+        let magnet = crate::magnet::MagnetLink::parse(input)?;
+        println!(
+            "Resolving magnet metadata for {}",
+            hex_encode(&magnet.info_hash)
+        );
+        let resolved = crate::magnet::resolve(&magnet, &peer_id)?;
+        (resolved.torrent, Some(resolved.peers))
+    } else {
+        let raw = fs::read(input).map_err(|e| format!("read torrent failed: {e}"))?;
+        let info_span = find_dict_value_span(&raw, b"info")?;
+        (Torrent::from_bytes(&raw, info_span)?, None)
+    };
 
     println!(
         "Name: {}\nInfoHash: {}\nPieces: {} ({} bytes each)\nTotal: {} bytes",
@@ -237,16 +254,21 @@ fn run_client(torrent_path: &str, out_dir: &str) -> Result<(), String> {
         torrent.total_length,
     );
 
-    let tracker_res = match announce_http(&torrent, &peer_id, 6881) {
-        Ok(res) => {
-            println!("Tracker returned {} peers", res.peers.len());
-            res
-        }
-        Err(e) => {
-            println!("Tracker announce failed: {e}");
-            crate::tracker::TrackerResponse {
-                interval: 0,
-                peers: Vec::new(),
+    let tracker_res = if let Some(peers) = magnet_peers {
+        println!("Magnet resolution returned {} peers", peers.len());
+        crate::tracker::TrackerResponse { interval: 0, peers }
+    } else {
+        match announce_http(&torrent, &peer_id, 6881) {
+            Ok(res) => {
+                println!("Tracker returned {} peers", res.peers.len());
+                res
+            }
+            Err(e) => {
+                println!("Tracker announce failed: {e}");
+                crate::tracker::TrackerResponse {
+                    interval: 0,
+                    peers: Vec::new(),
+                }
             }
         }
     };
@@ -393,8 +415,12 @@ fn handle_peer(
         &torrent.info_hash,
         peer_id,
         torrent.pieces.len(),
-        Duration::from_secs(5),
+        PEER_CONNECT_TIMEOUT,
     )?;
+    // A peer may legitimately be quiet for a while (keep-alives are sent every
+    // two minutes), so don't tear it down just because the handshake timeout
+    // is short.
+    conn.set_read_timeout(PEER_READ_TIMEOUT)?;
 
     conn.send_interested()?;
     let mut inflight = InFlightGuard::new(Arc::clone(&state));
@@ -416,7 +442,7 @@ fn handle_peer(
             }
         }
 
-        match conn.read_message() {
+        match conn.read_message_classified() {
             Ok(PeerMessage::Piece { index, begin, data }) => {
                 let p_idx = index as usize;
                 let block_idx = (begin / BLOCK_SIZE) as usize;
@@ -470,7 +496,10 @@ fn handle_peer(
             | Ok(PeerMessage::Have(_))
             | Ok(PeerMessage::Bitfield(_)) => {}
             Ok(_) => {}
-            Err(e) => return Err(e),
+            // An idle read timeout or a clean disconnect is not a source
+            // failure: quietly move on to the next peer.
+            Err(PeerReadError::Timeout | PeerReadError::Disconnected) => return Ok(()),
+            Err(PeerReadError::Other(e)) => return Err(e),
         }
     }
 }
