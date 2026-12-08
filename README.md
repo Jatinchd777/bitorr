@@ -20,7 +20,7 @@ Point it at a torrent or magnet link and it will:
 
 - discover peers over HTTP trackers, magnet tracker hints (HTTP or UDP), or the DHT;
 - fetch the info dictionary from peers when starting from a magnet link;
-- pipeline 16 KiB blocks across up to 16 peer connections;
+- pipeline 16 KiB blocks across a configurable number of peer connections (16 by default);
 - SHA-1 verify each piece before writing it; and
 - fall back to HTTP web seeds when a torrent has `url-list` and the tracker returns no peers.
 
@@ -36,6 +36,7 @@ It is intentionally small: **under 3,000 lines of Rust**, zero crates, and a cod
 | **DHT** | One-shot BEP 5 `get_peers` walk over bootstrap nodes; no routing table required. |
 | **Metadata exchange** | BEP 9 `ut_metadata` over BEP 10, with SHA-1 validation of the fetched info dictionary. |
 | **Peer wire protocol** | Handshake, bitfield, choke/unchoke, keep-alive, and pipelined block requests. |
+| **Peer concurrency** | `--max-peers <N>` controls concurrent peer connections from 1 to 255 (default 16). |
 | **Web seeds** | BEP 19 HTTP range fallback when a torrent has `url-list` and no tracker peers are returned. |
 | **Piece verification** | Every piece is SHA-1 checked; corrupt pieces are discarded and re-fetched. |
 | **Multi-file output** | Global torrent offsets are mapped across files, including pieces that cross boundaries. |
@@ -60,10 +61,11 @@ cargo install --path .
 ### Usage
 
 ```text
-bitorr <path/to/file.torrent|magnet-url> [output_dir]
+bitorr [--max-peers <N>] <path/to/file.torrent|magnet-url> [output_dir]
 ```
 
-`output_dir` defaults to `./downloads`.
+`output_dir` defaults to `./downloads`. `--max-peers` sets how many peers the
+client connects to at once; it accepts 1–255 and defaults to 16.
 
 The examples assume `bitorr` is on your `PATH`; otherwise run `./target/release/bitorr`.
 
@@ -73,6 +75,9 @@ bitorr debian.torrent
 
 # Pick an output directory
 bitorr debian.torrent ~/Downloads
+
+# Use up to 64 peers at once
+bitorr --max-peers 64 debian.torrent ~/Downloads
 
 # From a magnet link (quote it — it contains & and %)
 bitorr 'magnet:?xt=urn:btih:...&tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce'
@@ -100,7 +105,7 @@ flowchart LR
     A[".torrent / magnet"] --> B["Metainfo<br/>bencode + SHA-1"]
     B --> C["Trackers<br/>HTTP · UDP hints"]
     B --> D["DHT<br/>BEP 5 get_peers<br/>(magnet)"]
-    C --> E["Peer pool<br/>up to 16 workers"]
+    C --> E["Peer pool<br/>up to --max-peers workers"]
     D --> E
     E --> F["Block scheduler<br/>8 requests per peer"]
     F --> G["Piece assembler<br/>SHA-1 verify"]
@@ -112,7 +117,7 @@ flowchart LR
 1. **Metainfo.** The `.torrent` is parsed into a `Torrent`: piece hashes, piece length, files, and the exact byte span of the `info` dictionary so the info-hash matches what trackers expect. Magnets skip straight to discovery.
 2. **Discovery.** For a torrent file, the client announces to its HTTP tracker. For a magnet, it tries each HTTP or UDP tracker hint in order; if none work, it performs a BEP 5 `get_peers` lookup through the DHT bootstrap nodes.
 3. **Metadata (magnet only).** Peers are asked for the info dictionary over BEP 9 `ut_metadata`. The response is SHA-1 checked against the magnet's info-hash before it is trusted.
-4. **Scheduling.** Up to 16 workers connect to peers. A shared scheduler hands out 16 KiB blocks, finishes in-progress pieces first, and returns blocks that time out after 10 seconds to the pool.
+4. **Scheduling.** Up to `--max-peers` workers connect to peers (16 by default). A shared scheduler hands out 16 KiB blocks, finishes in-progress pieces first, and returns blocks that time out after 10 seconds to the pool.
 5. **Verification and write.** Each completed piece is SHA-1 checked. Good pieces go to a dedicated writer thread that maps global offsets onto one or more files; bad pieces are reset and fetched again.
 
 ### Design notes
@@ -178,7 +183,7 @@ src/
 cargo test
 ```
 
-The current suite has 14 unit tests covering SHA-1 FIPS vectors, magnet parsing (hex, base32, tracker hints, trackerless links), DHT wire format and a local UDP round trip, UDP tracker responses, and peer error classification.
+The current suite has 19 unit tests covering SHA-1 FIPS vectors, magnet parsing (hex, base32, tracker hints, trackerless links), CLI argument parsing, DHT wire format and a local UDP round trip, UDP tracker responses, and peer error classification.
 
 ## Contributing
 

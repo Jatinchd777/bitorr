@@ -60,7 +60,6 @@ fn parse_at(input: &[u8], pos: &mut usize) -> Result<ParsedSpan, String> {
             if num_slice.is_empty() {
                 return Err("empty integer".into());
             }
-            // Reject leading zeros except "-0" check / "0"
             if num_slice == b"-0" {
                 return Err("invalid -0".into());
             }
@@ -76,7 +75,7 @@ fn parse_at(input: &[u8], pos: &mut usize) -> Result<ParsedSpan, String> {
             }
             let s = std::str::from_utf8(num_slice).map_err(|_| "invalid utf8 in int")?;
             let n: i64 = s.parse().map_err(|e| format!("bad int: {e}"))?;
-            *pos += end_idx + 1; // skip 'e'
+            *pos += end_idx + 1;
             BValue::Int(n)
         }
         b'l' => {
@@ -88,7 +87,7 @@ fn parse_at(input: &[u8], pos: &mut usize) -> Result<ParsedSpan, String> {
             if *pos >= input.len() {
                 return Err("unterminated list".into());
             }
-            *pos += 1; // skip 'e'
+            *pos += 1;
             BValue::List(items)
         }
         b'd' => {
@@ -106,7 +105,7 @@ fn parse_at(input: &[u8], pos: &mut usize) -> Result<ParsedSpan, String> {
             if *pos >= input.len() {
                 return Err("unterminated dict".into());
             }
-            *pos += 1; // skip 'e'
+            *pos += 1;
             BValue::Dict(map)
         }
         b'0'..=b'9' => {

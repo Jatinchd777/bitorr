@@ -311,7 +311,6 @@ fn parse_udp_announce_response(
 }
 
 fn parse_compact_peers(bytes: &[u8]) -> Result<Vec<SocketAddrV4>, String> {
-    //if bytes.len() % 6 != 0
     if !bytes.len().is_multiple_of(6) {
         return Err("compact peers length is not a multiple of 6".into());
     }

@@ -25,10 +25,87 @@ use crate::sha1::hex_encode;
 use crate::storage::{DiskWriter, PieceAssembler};
 use crate::tracker::{announce_http, generate_peer_id};
 
+const DEFAULT_MAX_PEERS: u8 = 16;
 const MAX_PIPELINE: usize = 8;
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CliArgs {
+    input: String,
+    out_dir: String,
+    max_peers: u8,
+}
+
+enum Invocation {
+    Run(CliArgs),
+    Help,
+}
+
+fn usage(program: &str) -> String {
+    format!(
+        "Usage: {program} [--max-peers <N>] <path/to/file.torrent|magnet-url> [output_dir]\n\
+         \n\
+         Arguments:\n\
+         \x20 <path/to/file.torrent|magnet-url>  Torrent file or magnet URL to download\n\
+         \x20 [output_dir]                       Output directory (default: ./downloads)\n\
+         \n\
+         Options:\n\
+         \x20 --max-peers <N>  Maximum number of peers to connect to at once (1-255, default: {DEFAULT_MAX_PEERS})\n\
+         \x20 -h, --help       Show this help"
+    )
+}
+
+fn parse_max_peers(value: &str) -> Result<u8, String> {
+    let peers = value.parse::<u8>().map_err(|_| {
+        format!("invalid --max-peers value '{value}': expected an integer between 1 and 255")
+    })?;
+    if peers == 0 {
+        return Err("--max-peers must be at least 1".into());
+    }
+    Ok(peers)
+}
+
+fn parse_args(args: &[String]) -> Result<Invocation, String> {
+    let mut positionals = Vec::new();
+    let mut max_peers = DEFAULT_MAX_PEERS;
+    let mut iter = args.iter().skip(1);
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "--max-peers" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--max-peers requires a value".to_string())?;
+                max_peers = parse_max_peers(value)?;
+            }
+            _ if arg.starts_with("--max-peers=") => {
+                max_peers = parse_max_peers(&arg["--max-peers=".len()..])?;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown option: {arg}"));
+            }
+            _ => {
+                if positionals.len() >= 2 {
+                    return Err(format!("unexpected argument: {arg}"));
+                }
+                positionals.push(arg.as_str());
+            }
+        }
+    }
+
+    let input = positionals
+        .first()
+        .ok_or_else(|| "missing torrent path or magnet URL".to_string())?;
+    let out_dir = positionals.get(1).copied().unwrap_or("./downloads");
+
+    Ok(Invocation::Run(CliArgs {
+        input: (*input).to_string(),
+        out_dir: out_dir.to_string(),
+        max_peers,
+    }))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockSlot {
@@ -88,7 +165,6 @@ impl SharedState {
         let block_sz = BLOCK_SIZE as usize;
         let mut out = Vec::with_capacity(max_reqs);
 
-        // 1. Finish or reclaim timed-out blocks on pieces already in progress
         for (&p_idx, slots) in self.piece_blocks.iter_mut() {
             if self.have_piece[p_idx] || !peer.has_piece(p_idx) {
                 continue;
@@ -113,7 +189,6 @@ impl SharedState {
             }
         }
 
-        // 2. Claim blocks from new pieces this peer has
         for p_idx in 0..torrent.pieces.len() {
             if out.len() >= max_reqs {
                 break;
@@ -212,24 +287,26 @@ impl Drop for InFlightGuard {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!(
-            "Usage: {} <path/to/file.torrent|magnet-url> [output_dir]",
-            args[0]
-        );
-        process::exit(1);
-    }
+    let program = &args[0];
+    let cli = match parse_args(&args) {
+        Ok(Invocation::Help) => {
+            println!("{}", usage(program));
+            return;
+        }
+        Ok(Invocation::Run(cli)) => cli,
+        Err(err) => {
+            eprintln!("Error: {err}\n\n{}", usage(program));
+            process::exit(1);
+        }
+    };
 
-    let torrent_path = &args[1];
-    let out_dir = args.get(2).map(String::as_str).unwrap_or("./downloads");
-
-    if let Err(err) = run_client(torrent_path, out_dir) {
+    if let Err(err) = run_client(&cli.input, &cli.out_dir, cli.max_peers) {
         eprintln!("Error: {err}");
         process::exit(1);
     }
 }
 
-fn run_client(input: &str, out_dir: &str) -> Result<(), String> {
+fn run_client(input: &str, out_dir: &str, max_peers: u8) -> Result<(), String> {
     let peer_id = generate_peer_id();
     let (torrent, magnet_peers) = if input.starts_with("magnet:") {
         let magnet = crate::magnet::MagnetLink::parse(input)?;
@@ -237,7 +314,7 @@ fn run_client(input: &str, out_dir: &str) -> Result<(), String> {
             "Resolving magnet metadata for {}",
             hex_encode(&magnet.info_hash)
         );
-        let resolved = crate::magnet::resolve(&magnet, &peer_id)?;
+        let resolved = crate::magnet::resolve(&magnet, &peer_id, usize::from(max_peers))?;
         (resolved.torrent, Some(resolved.peers))
     } else {
         let raw = fs::read(input).map_err(|e| format!("read torrent failed: {e}"))?;
@@ -332,7 +409,7 @@ fn run_client(input: &str, out_dir: &str) -> Result<(), String> {
     let peer_queue = Arc::new(Mutex::new(VecDeque::from(tracker_res.peers)));
     let torrent_arc = Arc::new(torrent);
 
-    let num_workers = 16usize.min(peer_queue.lock().unwrap().len()).max(1);
+    let num_workers = usize::from(max_peers).min(peer_queue.lock().unwrap().len());
     let active_workers = Arc::new(AtomicUsize::new(num_workers));
     let mut workers = Vec::with_capacity(num_workers);
 
@@ -501,5 +578,75 @@ fn handle_peer(
             Err(PeerReadError::Timeout | PeerReadError::Disconnected) => return Ok(()),
             Err(PeerReadError::Other(e)) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn run_args(values: &[&str]) -> CliArgs {
+        match parse_args(&args(values)).unwrap() {
+            Invocation::Run(cli) => cli,
+            Invocation::Help => panic!("expected a run invocation"),
+        }
+    }
+
+    #[test]
+    fn parses_default_arguments() {
+        let cli = run_args(&["bitorr", "file.torrent"]);
+
+        assert_eq!(cli.input, "file.torrent");
+        assert_eq!(cli.out_dir, "./downloads");
+        assert_eq!(cli.max_peers, DEFAULT_MAX_PEERS);
+    }
+
+    #[test]
+    fn parses_max_peers_in_any_position() {
+        let before = run_args(&["bitorr", "--max-peers", "64", "file.torrent", "out"]);
+        assert_eq!(before.max_peers, 64);
+        assert_eq!(before.input, "file.torrent");
+        assert_eq!(before.out_dir, "out");
+
+        let after = run_args(&["bitorr", "file.torrent", "out", "--max-peers=255"]);
+        assert_eq!(after.max_peers, 255);
+        assert_eq!(after.input, "file.torrent");
+        assert_eq!(after.out_dir, "out");
+    }
+
+    #[test]
+    fn rejects_invalid_max_peers() {
+        for value in ["0", "256", "-1", "plenty"] {
+            assert!(
+                parse_args(&args(&["bitorr", "--max-peers", value, "file.torrent"])).is_err(),
+                "accepted invalid --max-peers value {value}"
+            );
+        }
+
+        assert!(parse_args(&args(&["bitorr", "--max-peers"])).is_err());
+        assert!(parse_args(&args(&["bitorr", "--max-peers=", "file.torrent"])).is_err());
+    }
+
+    #[test]
+    fn recognizes_help() {
+        assert!(matches!(
+            parse_args(&args(&["bitorr", "--help"])).unwrap(),
+            Invocation::Help
+        ));
+        assert!(matches!(
+            parse_args(&args(&["bitorr", "-h"])).unwrap(),
+            Invocation::Help
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_extra_arguments() {
+        assert!(parse_args(&args(&["bitorr", "--bogus", "file.torrent"])).is_err());
+        assert!(parse_args(&args(&["bitorr"])).is_err());
+        assert!(parse_args(&args(&["bitorr", "file.torrent", "out", "extra"])).is_err());
     }
 }

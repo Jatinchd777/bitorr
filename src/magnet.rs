@@ -8,7 +8,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const METADATA_PEER_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_METADATA_WORKERS: usize = 16;
 const MAX_REPORTED_PEER_FAILURES: usize = 8;
 
 #[derive(Debug)]
@@ -68,7 +67,6 @@ impl MagnetLink {
         let info_hash = info_hash.ok_or("magnet URL is missing a valid xt=urn:btih value")?;
         trackers.dedup();
 
-        // A magnet without trackers is valid: peers will be discovered via DHT.
         Ok(Self {
             info_hash,
             trackers,
@@ -76,7 +74,11 @@ impl MagnetLink {
     }
 }
 
-pub fn resolve(magnet: &MagnetLink, peer_id: &[u8; 20]) -> Result<ResolvedMagnet, String> {
+pub fn resolve(
+    magnet: &MagnetLink,
+    peer_id: &[u8; 20],
+    max_peers: usize,
+) -> Result<ResolvedMagnet, String> {
     let mut failures = Vec::new();
 
     for tracker in &magnet.trackers {
@@ -88,7 +90,7 @@ pub fn resolve(magnet: &MagnetLink, peer_id: &[u8; 20]) -> Result<ResolvedMagnet
             }
         };
 
-        match fetch_metadata_from_peers(&response.peers, &magnet.info_hash, peer_id) {
+        match fetch_metadata_from_peers(&response.peers, &magnet.info_hash, peer_id, max_peers) {
             Ok(metadata) => match torrent_from_metadata(&metadata, Some(tracker)) {
                 Ok(torrent) => {
                     return Ok(ResolvedMagnet {
@@ -102,9 +104,9 @@ pub fn resolve(magnet: &MagnetLink, peer_id: &[u8; 20]) -> Result<ResolvedMagnet
         }
     }
 
-    // No usable tracker, or every tracker failed: use the DHT to find peers.
     match crate::dht::find_peers(&magnet.info_hash) {
-        Ok(peers) => match fetch_metadata_from_peers(&peers, &magnet.info_hash, peer_id) {
+        Ok(peers) => match fetch_metadata_from_peers(&peers, &magnet.info_hash, peer_id, max_peers)
+        {
             Ok(metadata) => match torrent_from_metadata(&metadata, None) {
                 Ok(torrent) => return Ok(ResolvedMagnet { torrent, peers }),
                 Err(error) => failures.push(format!("DHT: {error}")),
@@ -128,6 +130,7 @@ fn fetch_metadata_from_peers(
     peers: &[SocketAddrV4],
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
+    max_peers: usize,
 ) -> Result<Vec<u8>, String> {
     if peers.is_empty() {
         return Err("tracker returned no peers".into());
@@ -136,7 +139,7 @@ fn fetch_metadata_from_peers(
     let next_peer = AtomicUsize::new(0);
     let found_metadata = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel();
-    let worker_count = peers.len().min(MAX_METADATA_WORKERS);
+    let worker_count = peers.len().min(max_peers.max(1));
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -382,7 +385,7 @@ mod tests {
 
     #[test]
     fn reports_empty_peer_list() {
-        let err = fetch_metadata_from_peers(&[], &[0; 20], &[0; 20]).unwrap_err();
+        let err = fetch_metadata_from_peers(&[], &[0; 20], &[0; 20], 16).unwrap_err();
 
         assert_eq!(err, "tracker returned no peers");
     }

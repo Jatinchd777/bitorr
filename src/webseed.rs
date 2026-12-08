@@ -33,9 +33,6 @@ impl WebSeed {
             return None;
         }
         let host_port = if is_https {
-            // HTTPS is not supported (no TLS in this client), but many
-            // mirrors also serve plain HTTP, so try port 80 with the bare
-            // hostname.
             let host = match host_port.rsplit_once(':') {
                 Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => h,
                 _ => host_port,
@@ -137,15 +134,12 @@ pub fn download_all(
         let on_piece = std::sync::Arc::clone(&on_piece);
 
         handles.push(std::thread::spawn(move || {
-            // Each worker starts at a different seed and rotates through
-            // all of them on failure.
             let seed_offset = w % seeds.len();
             loop {
                 let idx = next_index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if idx >= total {
                     break;
                 }
-                // Try seeds starting from our offset.
                 let mut got: Option<Vec<u8>> = None;
                 let mut last_err = String::new();
                 for i in 0..seeds.len() {

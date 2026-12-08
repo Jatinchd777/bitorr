@@ -115,7 +115,6 @@ impl Torrent {
             })
             .collect();
 
-        // Single-file vs Multi-file mode
         let (files, total_length) =
             if let Some(BValue::Int(len)) = info_dict.get(b"length".as_slice()) {
                 let len = u64::try_from(*len).map_err(|_| "negative file length")?;

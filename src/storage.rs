@@ -50,8 +50,6 @@ impl PieceAssembler {
 
     pub fn push_block(&mut self, begin: usize, data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let block_sz = BLOCK_SIZE as usize;
-        //if begin % block_sz != 0 {
-
         if !begin.is_multiple_of(block_sz) {
             return Err(format!("misaligned block begin {begin}"));
         }
@@ -75,7 +73,6 @@ impl PieceAssembler {
             if digest == self.expected_hash {
                 Ok(Some(std::mem::take(&mut self.buf)))
             } else {
-                // Reset on hash mismatch so bad blocks get re-fetched
                 self.buf = vec![0u8; self.expected_len];
                 self.received_blocks.fill(false);
                 self.completed_blocks = 0;
